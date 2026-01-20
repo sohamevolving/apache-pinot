@@ -1,0 +1,179 @@
+version: "3.9"
+
+services:
+  pinot-zookeeper:
+    image: ${ZK_IMAGE:-zookeeper:3.9.2}
+    container_name: pinot-zookeeper
+    restart: unless-stopped
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - pinot-demo
+    healthcheck:
+      test: ["CMD", "zkServer.sh", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  pinot-kafka:
+    image: ${KAFKA_IMAGE:-apache/kafka:latest}
+    container_name: kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - pinot-demo
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions.sh --bootstrap-server kafka:9092 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+    deploy:
+      replicas: ${KAFKA_REPLICAS:-1}
+
+  pinot-controller:
+    image: ${PINOT_IMAGE:-apachepinot/pinot:1.2.0}
+    command: StartController -zkAddress pinot-zookeeper:2181
+    container_name: pinot-controller
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      JAVA_OPTS: "-Dplugins.dir=/opt/pinot/plugins -Xms1G -Xmx4G -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Xloggc:gc-pinot-controller.log"
+    depends_on:
+      pinot-zookeeper:
+        condition: service_healthy
+    networks:
+      - pinot-demo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  pinot-broker:
+    image: ${PINOT_IMAGE:-apachepinot/pinot:1.2.0}
+    command: StartBroker -zkAddress pinot-zookeeper:2181
+    container_name: pinot-broker
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      JAVA_OPTS: "-Dplugins.dir=/opt/pinot/plugins -Xms4G -Xmx4G -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Xloggc:gc-pinot-broker.log"
+    depends_on:
+      pinot-controller:
+        condition: service_healthy
+    networks:
+      - pinot-demo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8099/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  pinot-server:
+    image: ${PINOT_IMAGE:-apachepinot/pinot:1.2.0}
+    command: StartServer -zkAddress pinot-zookeeper:2181
+    container_name: pinot-server
+    restart: unless-stopped
+    ports:
+      - "8098:8098"
+    environment:
+      JAVA_OPTS: "-Dplugins.dir=/opt/pinot/plugins -Xms4G -Xmx16G -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Xloggc:gc-pinot-server.log"
+    depends_on:
+      pinot-broker:
+        condition: service_healthy
+    networks:
+      - pinot-demo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8097/health/readiness || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  fastapi-app:
+    build: ./fastapi-app
+    container_name: fastapi-app
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_HOST: "kafka"
+      KAFKA_PORT: "9092"
+    ports:
+      - "8000:8000"
+    depends_on:
+      - pinot-kafka
+    networks:
+      - pinot-demo
+  flink-jobmanager:
+    image: flink:1.18-scala_2.12
+    container_name: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"            # Flink UI
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+    networks:
+      - pinot-demo
+    depends_on:
+      - pinot-kafka
+
+  flink-taskmanager:
+      image: flink:1.18-scala_2.12
+      container_name: flink-taskmanager
+      command: taskmanager
+      environment:
+        - |
+          FLINK_PROPERTIES=
+          jobmanager.rpc.address: flink-jobmanager
+          taskmanager.numberOfTaskSlots: 2
+      networks:
+        - pinot-demo
+      depends_on:
+        - flink-jobmanager
+        - pinot-kafka
+
+  pyflink-job:
+      image: flink:1.18-scala_2.12
+      container_name: pyflink-job
+      depends_on:
+        - flink-jobmanager
+        - flink-taskmanager
+        - pinot-kafka
+      volumes:
+        # your PyFlink script with the KafkaSource/Sink code
+        - ./flink-job.py:/opt/flink/job/flink-job.py
+      working_dir: /opt/flink
+      command: >
+        bash -c "
+        python -m pip install pyflink &&
+        python /opt/flink/job/flink-job.py
+        "
+      networks:
+        - pinot-demo
+
+
+networks:
+  pinot-demo:
+    name: pinot-demo
+    driver: bridge
